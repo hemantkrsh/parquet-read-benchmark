@@ -4,10 +4,18 @@ use parquet::column::page::Page;
 use rayon::ThreadPoolBuilder;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::thread;
+use crossbeam_channel::bounded;
+
 
 /// Configuration for parallel page reading
 pub struct ParallelReadConfig {
+    /// NUmber of parallel IO threads to use
+    pub io_num_threads: usize,
+    /// Capacity of the channel between IO and CPU threads
+    pub channel_capacity: usize,
     /// Number of parallel tasks to use
     pub num_parallelism: usize,
     /// Number of rows to process in each batch
@@ -17,10 +25,77 @@ pub struct ParallelReadConfig {
 impl Default for ParallelReadConfig {
     fn default() -> Self {
         Self {
+            io_num_threads: 4,
+            channel_capacity: 8,
             num_parallelism: num_cpus::get(),
             batch_size: 1024,
         }
     }
+}
+
+pub fn benchmark_io_cpu_pipeline<P:AsRef<Path>>(file_path:P,config: ParallelReadConfig) -> Result<()>{
+    let file = File::open(file_path)?;
+    let serialised_reader = SerializedFileReader::new(file)?;
+    let metadata = serialised_reader.metadata();
+    let num_row_groups = metadata.num_row_groups();
+    let columns = metadata.file_metadata().schema_descr().num_columns();
+    println!("File has {} row groups and {} columns",num_row_groups,columns);
+
+    let (io_sender,cpu_receiver) = bounded::<Page>(config.channel_capacity);
+
+    let mut work_units = Vec::new();
+    for rg in 0..num_row_groups{
+        for col in 0..columns{
+            work_units.push((rg,col));
+        }   
+    }
+    
+    let work_units = Arc::new(work_units);
+    let work_counter = Arc::new(AtomicUsize::new(0));
+    let serialised_reader = Arc::new(serialised_reader);
+    let mut io_handles = Vec::new();
+
+    for thread_id in 0..config.io_num_threads{
+        let work_unit = Arc::clone(&work_units);
+        let work_counter = Arc::clone(&work_counter);
+        let io_sender = io_sender.clone();
+        let reader = serialised_reader.clone();
+
+        let handle = thread::spawn( move || {
+            loop {
+                let index = work_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if index >= work_unit.len() {
+                    break; // No more work units
+                }
+                let (rg, col) = work_unit[index];
+                let row_group = reader.get_row_group(rg).unwrap();
+                let mut page_reader = row_group.get_column_page_reader(col).unwrap();
+
+                loop {
+                    match page_reader.get_next_page() {
+                        Ok(Some(page)) => {
+                            if let Err(e) = io_sender.send(page) {
+                                eprintln!("Error sending page to CPU thread: {}", e);
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            // End of the column chunk
+                            println!("Finished reading pages for row group {}, column {}", rg, col);
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!("Error reading page: {}", e);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        io_handles.push(handle);
+    }
+
+    Ok(())
 }
 
 /// Reads a parquet file and processes its pages in parallel
@@ -262,6 +337,8 @@ mod tests {
         let config = ParallelReadConfig {
             num_parallelism: 2,
             batch_size: 1024,
+            io_num_threads: todo!(),
+            channel_capacity: todo!(),
         };
         
         let result = read_pages_parallel(&file_path, config);
