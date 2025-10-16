@@ -12,3 +12,4 @@ env_logger = "0.10.0"
 num_cpus = "1.16.0"  # For getting the number of CPU cores
 tempfile = "3.23.0"
 crossbeam-channel = "0.5.15"
+bytes = "1.10.1"

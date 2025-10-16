@@ -1,13 +1,12 @@
-use anyhow::Result;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::column::page::Page;
-use rayon::ThreadPoolBuilder;
+use parquet::column::page::{self, Page};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::thread;
 use crossbeam_channel::bounded;
+use anyhow::Result;
 
 
 /// Configuration for parallel page reading
@@ -95,6 +94,32 @@ pub fn benchmark_io_cpu_pipeline<P:AsRef<Path>>(file_path:P,config: ParallelRead
         io_handles.push(handle);
     }
 
+    drop(io_sender); // Close the sender to signal no more pages will be sent
+
+    //process pages in CPU threads
+    let mut cpu_handles = Vec::new();
+    for _ in 0..config.num_parallelism{
+        let cpu_receiver = cpu_receiver.clone();
+        let handle = thread::spawn( move || {
+            while let Ok(page) = cpu_receiver.recv(){
+                if let Err(err) = decode(page) {
+                    eprintln!("Error decoding page: {}",err);
+                }
+            }
+        });
+        cpu_handles.push(handle);
+    }
+
+    drop(cpu_receiver); // Close the receiver to signal no more pages will be received
+
+    for handle in io_handles{
+        handle.join().unwrap();
+    }
+
+    for handle in cpu_handles{
+        handle.join().unwrap();
+    }
+
     Ok(())
 }
 
@@ -150,114 +175,68 @@ pub fn read_pages_parallel<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Decodes a parquet page and extracts the data
+/// simulates decoding a parquet page and extracting the data
 fn decode(page: Page) -> Result<()> {
     match page {
-        Page::DataPage {
-            buf,
-            num_values,
-            encoding,
-            def_level_encoding,
-            rep_level_encoding,
-            statistics,
-        } => {
-            println!(
-                "Data page: {} values, encoding: {:?}, def_level_encoding: {:?}, rep_level_encoding: {:?}",
-                num_values, encoding, def_level_encoding, rep_level_encoding
-            );
-            
-            // Decode the page data based on encoding type
-            decode_page_data(&buf, num_values, encoding)?;
-            
-            if let Some(_stats) = statistics {
-                println!("Page statistics available");
-            }
-        }
-        Page::DataPageV2 {
-            buf,
-            num_values,
-            encoding,
-            num_nulls,
-            num_rows,
-            def_levels_byte_len,
-            rep_levels_byte_len,
-            is_compressed,
-            statistics: _,
-        } => {
-            println!(
-                "Data page v2: {} values, {} rows, {} nulls, encoding: {:?}",
-                num_values, num_rows, num_nulls, encoding
-            );
-            println!(
-                "Def levels: {} bytes, Rep levels: {} bytes, Compressed: {}",
-                def_levels_byte_len, rep_levels_byte_len, is_compressed
-            );
-            
-            // Skip definition and repetition levels for data decoding
-            let data_offset = def_levels_byte_len + rep_levels_byte_len;
-            let data_buf = &buf[data_offset as usize..];
-            
-            decode_page_data(data_buf, num_values, encoding)?;
-        }
-        Page::DictionaryPage {
-            buf,
-            num_values,
-            encoding,
-            is_sorted,
-        } => {
-            println!(
-                "Dictionary page: {} values, encoding: {:?}, sorted: {}",
-                num_values, encoding, is_sorted
-            );
-            
-            // Decode dictionary values
-            decode_dictionary_data(&buf, num_values, encoding)?;
-        }
+        Page::DataPage {buf,num_values, ..} => decode_page_data(buf, num_values),
+        Page::DataPageV2 { buf, num_values, .. } => decode_page_data(buf, num_values),
+        Page::DictionaryPage { buf, num_values, .. } => decode_page_data(buf, num_values),
     }
-    
     Ok(())
 }
 
-/// Decodes page data based on the encoding type
-fn decode_page_data(buf: &[u8], num_values: u32, encoding: parquet::basic::Encoding) -> Result<()> {
-    use parquet::basic::Encoding;
-    
-    println!("Decoding {} values with encoding {:?}", num_values, encoding);
-    println!("Data buffer size: {} bytes", buf.len());
-    
-    match encoding {
-        Encoding::PLAIN => {
-            println!("Plain encoding - data is stored as-is");
-            // For plain encoding, data is stored directly
-            // The actual decoding would depend on the physical type
-        }
-        Encoding::RLE_DICTIONARY => {
-            println!("RLE Dictionary encoding - values are indices into a dictionary");
-            // Dictionary encoded values are typically stored as integers
-        }
-        Encoding::RLE => {
-            println!("Run Length Encoding");
-            // RLE encodes repeated values efficiently
-        }
-        Encoding::DELTA_BINARY_PACKED => {
-            println!("Delta binary packed encoding");
-            // Efficient for sorted integer sequences
-        }
-        Encoding::DELTA_LENGTH_BYTE_ARRAY => {
-            println!("Delta length byte array encoding");
-            // Efficient for byte arrays with similar lengths
-        }
-        Encoding::DELTA_BYTE_ARRAY => {
-            println!("Delta byte array encoding");
-            // Efficient for byte arrays with common prefixes
-        }
-        _ => {
-            println!("Other encoding type: {:?}", encoding);
-        }
+fn decode_page_data(buf: bytes::Bytes, num_values: u32) {
+    println!(
+        "Data page: {} values, buffer size: {} bytes",
+        num_values, buf.len()
+    );
+    let work = buf.len() /1000;
+    for unit in 0..work{
+       //simulate decoding work
+       let _dummy:f64 = (0..1000).map(|i| i as f64 * 0.5).sum(); 
     }
-    
-    Ok(())
 }
+
+// /// Decodes page data based on the encoding type
+// fn decode_page_data(buf: &[u8], num_values: u32, encoding: parquet::basic::Encoding) -> Result<()> {
+//     use parquet::basic::Encoding;
+    
+//     println!("Decoding {} values with encoding {:?}", num_values, encoding);
+//     println!("Data buffer size: {} bytes", buf.len());
+    
+//     match encoding {
+//         Encoding::PLAIN => {
+//             println!("Plain encoding - data is stored as-is");
+//             // For plain encoding, data is stored directly
+//             // The actual decoding would depend on the physical type
+//         }
+//         Encoding::RLE_DICTIONARY => {
+//             println!("RLE Dictionary encoding - values are indices into a dictionary");
+//             // Dictionary encoded values are typically stored as integers
+//         }
+//         Encoding::RLE => {
+//             println!("Run Length Encoding");
+//             // RLE encodes repeated values efficiently
+//         }
+//         Encoding::DELTA_BINARY_PACKED => {
+//             println!("Delta binary packed encoding");
+//             // Efficient for sorted integer sequences
+//         }
+//         Encoding::DELTA_LENGTH_BYTE_ARRAY => {
+//             println!("Delta length byte array encoding");
+//             // Efficient for byte arrays with similar lengths
+//         }
+//         Encoding::DELTA_BYTE_ARRAY => {
+//             println!("Delta byte array encoding");
+//             // Efficient for byte arrays with common prefixes
+//         }
+//         _ => {
+//             println!("Other encoding type: {:?}", encoding);
+//         }
+//     }
+    
+//     Ok(())
+// }
 
 /// Decodes dictionary page data
 fn decode_dictionary_data(buf: &[u8], num_values: u32, encoding: parquet::basic::Encoding) -> Result<()> {
@@ -273,11 +252,75 @@ fn decode_dictionary_data(buf: &[u8], num_values: u32, encoding: parquet::basic:
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use anyhow::{Result,Error, Ok};
     use tempfile::tempdir;
-    use parquet::file::properties::WriterProperties;
+    use parquet::file::properties::{WriterProperties,WriterVersion};
     use parquet::schema::parser::parse_message_type;
     use parquet::file::writer::SerializedFileWriter;
+
+
+    fn create_large_test_parquet(path:&Path,num_rows:usize,num_row_groups:usize) -> Result<()>{
+        let schema = "message schema {
+        REQUIRED INT32 id;
+        OPTIONAL BINARY name (UTF8);
+        OPTIONAL DOUBLE value;
+        OPTIONAL INT64 timestamp;
+        }";
+
+        let schema = Arc::new(parse_message_type(schema)?);
+        let file = File::create(path)?;
+        let props = Arc::new(WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_max_row_group_size(num_rows/num_row_groups) 
+        .build());
+
+        let mut writer = SerializedFileWriter::new(file, schema, props)?;
+
+        let rows_per_group = num_rows / num_row_groups;
+        for group in 0..num_row_groups{
+            let mut row_group_writer = writer.next_row_group()?;
+            let start_id = group*rows_per_group;
+            let end_id = start_id + rows_per_group;
+
+            // Write data for each column here
+            {
+                let mut id_writer = row_group_writer.next_column().unwrap().expect("could not get column writer");
+                let typed_id_writer = id_writer.typed::<parquet::data_type::Int32Type>();
+                let ids: Vec<i32> = (start_id..end_id).map(|i| i as i32).collect();
+                typed_id_writer.write_batch(&ids, None, None)?;
+            }
+
+            {
+                let mut name_writer = row_group_writer.next_column().unwrap().expect("could not get column writer");
+                let typed_name_writer = name_writer.typed::<parquet::data_type::ByteArrayType>();
+                let names: Vec<parquet::data_type::ByteArray> = (start_id..end_id).map(|i| format!("name_{}",i).as_bytes().into()).collect();
+                typed_name_writer.write_batch(&names,None,None)?;
+            }
+
+            {
+                let mut value_writer = row_group_writer.next_column().unwrap().expect("could not get column writer");
+                let typed_value_writer = value_writer.typed::<parquet::data_type::DoubleType>();
+                let values: Vec<f64> = (start_id..end_id).map(|i| i as f64 * 2.5).collect();
+                typed_value_writer.write_batch(&values, None, None)?;
+            }
+
+             {
+                let mut ts_writer = row_group_writer.next_column().unwrap().expect("timestamp column");
+                let typed_writer = ts_writer.typed::<parquet::data_type::Int64Type>();
+                let timestamps: Vec<i64> = (start_id..end_id).map(|i| i as i64 * 1000).collect();
+                typed_writer.write_batch(&timestamps, None, None)?;
+            }
+
+            row_group_writer.close()?;
+        }
+
+        writer.close()?;
+
+        Ok(())
+    }
 
     fn create_test_parquet(path: &Path) -> Result<()> {
         let schema = "message schema {
@@ -325,6 +368,13 @@ mod tests {
         Ok(())
     }
 
+
+    fn benchmark_page_level_read(config:ParallelReadConfig, file_path:&Path) -> Result<std::time::Duration,Error> {
+        let start = Instant::now();
+        benchmark_io_cpu_pipeline(file_path, config);
+        Ok(start.elapsed())
+    }
+
     #[test]
     fn test_read_pages_parallel() -> Result<()> {
         let dir = tempdir()?;
@@ -343,6 +393,37 @@ mod tests {
         
         let result = read_pages_parallel(&file_path, config);
         assert!(result.is_ok());
+        
+        dir.close()?;
+        Ok(())
+    }
+        #[test]
+       fn test_scalability_benchmark() -> Result<()> {
+        let dir = tempdir()?;
+        
+        println!("\nScalability test with different file sizes:");
+
+        let config = ParallelReadConfig::default();
+        
+        for (rows, row_groups) in [(1000, 2), (5000, 5), (10000, 10)] {
+            let file_path = dir.path().join(format!("scale_{}_{}.parquet", rows, row_groups));
+            create_large_test_parquet(&file_path, rows, row_groups)?;
+            
+            let pipeline_time = benchmark_page_level_read(config,&file_path.to_path_buf());
+            let rowgroup_time: Result<Duration,Error> = todo!();//read_rowgroup_level(&file_path)?;
+            let column_time: Result<Duration,Error> = todo!(); //read_column_parallel(&file_path)?;
+            
+            println!("Rows: {}, RowGroups: {}", rows, row_groups);
+            println!("  Row-group: {:?}", rowgroup_time);
+            println!("  Pipelined: {:?} (speedup: {:.2}x)", 
+                pipeline_time, 
+                rowgroup_time.unwrap().as_nanos() as f64 / pipeline_time.unwrap().as_nanos() as f64
+            );
+            println!("  Column-wise: {:?} (speedup: {:.2}x)", 
+                column_time,
+                rowgroup_time.unwrap().as_nanos() as f64 / column_time.unwrap().as_nanos() as f64
+            );
+        }
         
         dir.close()?;
         Ok(())
